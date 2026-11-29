@@ -95,7 +95,8 @@ int hexagonfs_remove(struct hexagonfs_fd **fds, int rootfd, int dirfd,
 int hexagonfs_rename(struct hexagonfs_fd **fds, int rootfd, int dirfd,
 		     const char *from, const char *to);
 
-int hexagonfs_overlay_open(const char *vpath, int flags,
-			   struct hexagonfs_fd **out);
+/* Open a file by absolute physical path through the mapped file type. */
+int hexagonfs_mapped_open(const char *path, int flags,
+			  struct hexagonfs_fd **out);
 
 #endif

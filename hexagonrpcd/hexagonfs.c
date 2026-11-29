@@ -31,7 +31,6 @@
 #include <unistd.h>
 
 #include "hexagonfs.h"
-#include "overlay.h"
 
 static char *copy_segment_and_advance(const char *path,
 				      bool *trailing_slash,
@@ -116,14 +115,175 @@ static void destroy_file_descriptor(struct hexagonfs_fd *fd)
 	}
 }
 
+/*
+ * Writable overlay for the HexagonFS.
+ *
+ * The DSP-visible tree served through -R is read-only, but the sensors PD
+ * opens its registry for writing.  The overlay is a real directory (-O) that
+ * mirrors the DSP-visible paths: the first write to a file copies the -R file
+ * into the overlay, and from then on the overlay version is what the DSP sees.
+ * Files are still served through the ordinary hexagonfs_mapped_ops type; the
+ * overlay only adds a second physical location and the copy-up step.
+ */
+static char *overlay_root;
+
+static const char *overlay_relative(const char *vpath)
+{
+	while (*vpath == '/')
+		vpath++;
+
+	return vpath;
+}
+
+static bool overlay_enabled(void)
+{
+	return overlay_root != NULL;
+}
+
 int hexagonfs_set_overlay(const char *dir)
 {
-	return overlay_init(dir);
+	if (dir == NULL || dir[0] == '\0')
+		return -EINVAL;
+
+	overlay_root = realpath(dir, NULL);
+	if (overlay_root == NULL) {
+		if (mkdir(dir, 0755) < 0 && errno != EEXIST)
+			return -errno;
+		overlay_root = realpath(dir, NULL);
+		if (overlay_root == NULL)
+			return -errno;
+	}
+
+	return 0;
 }
 
 bool hexagonfs_overlay_enabled(void)
 {
 	return overlay_enabled();
+}
+
+/* Map a DSP-visible path to the path below the overlay directory. */
+static int overlay_phys_path(const char *vpath, char *buf, size_t size)
+{
+	int ret;
+
+	if (!overlay_enabled())
+		return -ENOSYS;
+
+	ret = snprintf(buf, size, "%s/%s", overlay_root, overlay_relative(vpath));
+	if (ret < 0 || (size_t) ret >= size)
+		return -ENAMETOOLONG;
+
+	return 0;
+}
+
+/* Create all parent directories of an overlay path, like mkdir -p. */
+static int overlay_mkdir_parents(const char *vpath)
+{
+	char path[PATH_MAX];
+	char *slash;
+	int ret;
+
+	ret = overlay_phys_path(vpath, path, sizeof(path));
+	if (ret)
+		return ret;
+
+	for (slash = path; (slash = strchr(slash + 1, '/')); slash++) {
+		*slash = '\0';
+		if (mkdir(path, 0755) < 0 && errno != EEXIST) {
+			*slash = '/';
+			return -errno;
+		}
+		*slash = '/';
+	}
+
+	return 0;
+}
+
+static int overlay_open(const char *vpath, int flags, mode_t mode)
+{
+	char path[PATH_MAX];
+	int ret;
+
+	if (flags & (O_CREAT | O_WRONLY | O_RDWR)) {
+		ret = overlay_mkdir_parents(vpath);
+		if (ret)
+			return ret;
+	}
+
+	ret = overlay_phys_path(vpath, path, sizeof(path));
+	if (ret)
+		return ret;
+
+	ret = open(path, flags, mode);
+	if (ret < 0)
+		return -errno;
+
+	return ret;
+}
+
+static bool overlay_exists(const char *vpath)
+{
+	char path[PATH_MAX];
+
+	if (overlay_phys_path(vpath, path, sizeof(path)))
+		return false;
+
+	return access(path, F_OK) == 0;
+}
+
+static int overlay_stat(const char *vpath, struct stat *st)
+{
+	char path[PATH_MAX];
+	int ret;
+
+	ret = overlay_phys_path(vpath, path, sizeof(path));
+	if (ret)
+		return ret;
+
+	if (stat(path, st) < 0)
+		return -errno;
+
+	return 0;
+}
+
+static int overlay_remove(const char *vpath)
+{
+	char path[PATH_MAX];
+	int ret;
+
+	ret = overlay_phys_path(vpath, path, sizeof(path));
+	if (ret)
+		return ret;
+
+	if (unlink(path) < 0)
+		return -errno;
+
+	return 0;
+}
+
+static int overlay_rename(const char *from, const char *to)
+{
+	char from_path[PATH_MAX];
+	char to_path[PATH_MAX];
+	int ret;
+
+	ret = overlay_phys_path(from, from_path, sizeof(from_path));
+	if (ret)
+		return ret;
+
+	ret = overlay_mkdir_parents(to);
+	if (ret)
+		return ret;
+
+	ret = overlay_phys_path(to, to_path, sizeof(to_path));
+	if (ret)
+		return ret;
+
+	if (rename(from_path, to_path) < 0)
+		return -errno;
+
+	return 0;
 }
 
 int hexagonfs_open_root(struct hexagonfs_fd **fds, struct hexagonfs_dirent *root)
@@ -195,6 +355,23 @@ static void path_pop(char *path)
 }
 
 /*
+ * Open a file that lives in the overlay, served through the ordinary mapped
+ * file type.  Callers set the DSP-visible vpath and the parent directory.
+ */
+static int overlay_open_file(const char *vpath, int flags,
+			     struct hexagonfs_fd **out)
+{
+	char path[PATH_MAX];
+	int ret;
+
+	ret = overlay_phys_path(vpath, path, sizeof(path));
+	if (ret)
+		return ret;
+
+	return hexagonfs_mapped_open(path, flags, out);
+}
+
+/*
  * Files written by the DSP live in the overlay; if one of them is opened for
  * reading, serve the overlay copy instead of the read-only tree.
  */
@@ -207,7 +384,7 @@ static int open_maybe_overlaid(struct hexagonfs_fd *dir, const char *vpath,
 
 	if (!expect_dir && overlay_enabled()
 	    && overlay_stat(vpath, &st) == 0 && S_ISREG(st.st_mode)) {
-		ret = hexagonfs_overlay_open(vpath, O_RDONLY, out);
+		ret = overlay_open_file(vpath, O_RDONLY, out);
 		if (ret)
 			return ret;
 
@@ -378,9 +555,15 @@ int hexagonfs_openat_write(struct hexagonfs_fd **fds, int rootfd, int dirfd,
 	if (ret)
 		return ret;
 
-	ret = hexagonfs_overlay_open(vpath, O_RDWR | O_CREAT | flags, &fd);
+	ret = overlay_open_file(vpath, O_RDWR | O_CREAT | flags, &fd);
 	if (ret)
 		return ret;
+
+	fd->vpath = strdup(vpath);
+	if (fd->vpath == NULL) {
+		destroy_file_descriptor(fd);
+		return -ENOMEM;
+	}
 
 	fd->up = fds[dirfd];
 

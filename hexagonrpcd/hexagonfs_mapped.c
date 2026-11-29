@@ -33,6 +33,7 @@
 struct mapped_ctx {
 	int fd;
 	DIR *dir;
+	bool writable;
 };
 
 static void mapped_close(void *fd_data)
@@ -179,6 +180,29 @@ static int mapped_seek(struct hexagonfs_fd *fd, off_t off, int whence)
 	return 0;
 }
 
+static ssize_t mapped_write(struct hexagonfs_fd *fd, size_t size,
+			    const void *ptr)
+{
+	struct mapped_ctx *ctx = fd->data;
+	ssize_t ret;
+
+	ret = write(ctx->fd, ptr, size);
+	if (ret < 0)
+		return -errno;
+
+	return ret;
+}
+
+static int mapped_fsync(struct hexagonfs_fd *fd)
+{
+	struct mapped_ctx *ctx = fd->data;
+
+	if (fsync(ctx->fd) < 0)
+		return -errno;
+
+	return 0;
+}
+
 static int mapped_stat(struct hexagonfs_fd *fd, struct stat *stats)
 {
 	struct mapped_ctx *ctx = fd->data;
@@ -204,6 +228,8 @@ static int mapped_stat(struct hexagonfs_fd *fd, struct stat *stats)
 			       | S_IROTH | S_IXOTH;
 	} else {
 		stats->st_mode = S_IFREG | S_IRUSR | S_IRGRP | S_IROTH;
+		if (ctx->writable)
+			stats->st_mode |= S_IWUSR;
 	}
 
 	stats->st_atim.tv_sec = phys.st_atim.tv_sec;
@@ -322,14 +348,64 @@ static int mapped_sysfs_stat(struct hexagonfs_fd *fd, struct stat *stats)
 	return 0;
 }
 
+/*
+ * Open a file by absolute physical path, presenting it through the same
+ * mapped file type used for the read-only tree.  This is how the writable
+ * overlay is served: hexagonfs copies the file up into the overlay directory
+ * and then opens it here with O_RDWR instead of inventing a separate file
+ * type just for writing.
+ */
+int hexagonfs_mapped_open(const char *path, int flags,
+			  struct hexagonfs_fd **out)
+{
+	struct mapped_ctx *ctx;
+	struct hexagonfs_fd *fd;
+	int ret;
+
+	ctx = malloc(sizeof(struct mapped_ctx));
+	if (ctx == NULL)
+		return -ENOMEM;
+
+	fd = calloc(1, sizeof(struct hexagonfs_fd));
+	if (fd == NULL) {
+		free(ctx);
+		return -ENOMEM;
+	}
+
+	ctx->fd = open(path, flags, 0644);
+	if (ctx->fd == -1) {
+		ret = -errno;
+		goto err_free;
+	}
+
+	ctx->dir = NULL;
+	ctx->writable = (flags & (O_WRONLY | O_RDWR)) != 0;
+
+	fd->is_assigned = false;
+	fd->up = NULL;
+	fd->ops = &hexagonfs_mapped_ops;
+	fd->data = ctx;
+
+	*out = fd;
+
+	return 0;
+
+err_free:
+	free(fd);
+	free(ctx);
+	return ret;
+}
+
 struct hexagonfs_file_ops hexagonfs_mapped_ops = {
 	.close = mapped_close,
 	.from_dirent = mapped_from_dirent,
 	.openat = mapped_openat,
 	.read = mapped_read,
 	.readdir = mapped_readdir,
+	.write = mapped_write,
 	.seek = mapped_seek,
 	.stat = mapped_stat,
+	.fsync = mapped_fsync,
 };
 
 struct hexagonfs_file_ops hexagonfs_mapped_or_empty_ops = {
