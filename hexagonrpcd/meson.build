@@ -20,4 +20,9 @@ executable('hexagonrpcd',
   link_with : libhexagonrpc,
   install_dir : get_option('bindir'),
 )
-install_man('hexagonrpcd.1')
+hexagonrpcd_manpage = configure_file(
+  input : 'hexagonrpcd.1.in',
+  output : 'hexagonrpcd.1',
+  configuration : {'hexagonrpcd_root_dir': hexagonrpcd_root_dir},
+)
+install_man(hexagonrpcd_manpage)

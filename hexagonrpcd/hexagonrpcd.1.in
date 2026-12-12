@@ -23,7 +23,7 @@ FastRPC device node to attach to
 Run client program with shared file descriptor
 .TP
 \fB\-R \fIDIR\fP
-Root directory of served files (default: /usr/share/qcom/)
+Root directory of served files (default: @hexagonrpcd_root_dir@)
 .TP
 \fB\-s\fP
 Attach to sensorspd
@@ -37,7 +37,7 @@ Hexagonrpcd serves files to the remote processor via a reverse tunnel interface
 to the remote processor. These files are by default searched for in:
 
 These files are searched for in a directory tree, starting at the location
-defined by the -R option, or in /usr/share/qcom by default:
+defined by the -R option, or in @hexagonrpcd_root_dir@ by default:
 
 .TS
 l l
@@ -56,10 +56,10 @@ These files and directories should be populated with files from your device's
 Android firmware.
 
 If you can pass the -R option, the convention is to pass -R
-/usr/share/qcom/SOC/VENDOR/DEVICE, where SOC is the SoC name in lowercase,
+@hexagonrpcd_root_dir@/SOC/VENDOR/DEVICE, where SOC is the SoC name in lowercase,
 VENDOR is the capitalized name of the device vendor, and DEVICE is the device
-name (e.g. -R /usr/share/qcom/sdm845/SHIFT/axolotl or -R
-/usr/share/qcom/sdm845/Thundercomm/db845c).
+name (e.g. -R @hexagonrpcd_root_dir@/sdm845/SHIFT/axolotl or -R
+@hexagonrpcd_root_dir@/sdm845/Thundercomm/db845c).
 
 .SH AUTHORS
 hexagonrpcd was written by The HexagonRPC Contributors <https://github.com/linux-msm/hexagonrpc>
