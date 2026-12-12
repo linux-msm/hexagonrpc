@@ -5,8 +5,9 @@ api_version = version_array[0] + '.' + version_array[1]
 
 include = include_directories('include')
 client_target = get_option('libexecdir') / 'hexagonrpc'
+hexagonrpcd_root_dir = get_option('hexagonrpcd_root_dir')
 
-cflags = ['-Wall', '-Wextra', '-Wpedantic', '-Wno-unused-parameter']
+cflags = ['-Wall', '-Wextra', '-Wpedantic', '-Wno-unused-parameter', '-DHEXAGONRPC_ROOT_DIR="' + hexagonrpcd_root_dir + '"']
 
 if get_option('hexagonrpcd_verbose')
   cflags += '-DHEXAGONRPC_VERBOSE'

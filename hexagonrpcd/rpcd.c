@@ -44,6 +44,10 @@
 #include "localctl.h"
 #include "rpcd_builder.h"
 
+#ifndef HEXAGONRPC_ROOT_DIR
+#define HEXAGONRPC_ROOT_DIR "/usr/share/qcom"
+#endif
+
 static int register_fastrpc_listener(int fd)
 {
 	uint32_t hdl;
@@ -76,7 +80,7 @@ static void print_usage(const char *argv0)
 	       "\t-d DSP\t\tDSP name (default: "")\n"
 	       "\t-f DEVICE\tFastRPC device node to attach to\n"
 	       "\t-p PROGRAM\tRun client program with shared file descriptor\n"
-	       "\t-R DIR\t\tRoot directory of served files (default: /usr/share/qcom/)\n"
+	       "\t-R DIR\t\tRoot directory of served files (default: "HEXAGONRPC_ROOT_DIR")\n"
 	       "\t-s\t\tAttach to sensorspd\n"
 	       "\t-h\t\tPrint help and exit\n");
 }
@@ -322,7 +326,7 @@ static char *guess_device_directory_from_compatible(void)
 			continue;
 		device_name += 1;
 
-		if (asprintf(&try_path, "/usr/share/qcom/%s/%s/%s",
+		if (asprintf(&try_path, HEXAGONRPC_ROOT_DIR"/%s/%s/%s",
 			     chipset_name, vendor_name, device_name) < 0)
 			goto free_model;
 
@@ -347,7 +351,7 @@ free_compatible:
 int main(int argc, char* argv[])
 {
 	char *fastrpc_node = NULL;
-	const char *device_dir = "/usr/share/qcom/";
+	const char *device_dir = HEXAGONRPC_ROOT_DIR;
 	const char *dsp = "";
 	const char *create_shell = NULL;
 	const char *guessed_device_dir;
