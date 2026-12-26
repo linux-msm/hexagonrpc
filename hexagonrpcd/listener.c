@@ -22,6 +22,7 @@
 #include <inttypes.h>
 #include <libhexagonrpc/error.h>
 #include <libhexagonrpc/hexagonrpc.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -493,6 +494,84 @@ err_free_outbufs:
 	return ret;
 }
 
+/*
+ * Build an output buffer array for an error reply.  The DSP still expects
+ * every output buffer the scalar signature announced, sized like the method
+ * definition says where we know it (OUT_BLOB), and as an empty buffer where
+ * the size depends on input data we could not trust.  This keeps the reply
+ * well-formed without writing past the buffer the DSP provided.
+ */
+static struct fastrpc_io_buffer *alloc_error_outbufs(const struct hrpc_method_def_interp4 *def,
+						     uint8_t n_outbufs)
+{
+	struct fastrpc_io_buffer *out;
+	size_t i, prim_size = 0;
+	bool has_prim = false;
+
+	out = calloc(n_outbufs ? n_outbufs : 1, sizeof(*out));
+	if (out == NULL)
+		return NULL;
+
+	if (def == NULL || n_outbufs == 0)
+		return out;
+
+	for (i = 0; i < def->n_args; i++) {
+		switch (def->args[i].t) {
+			case HRPC_ARG_OUT_BLOB:
+				has_prim = true;
+				prim_size += def->args[i].d;
+				break;
+			case HRPC_ARG_OUT_TYPE:
+				has_prim = true;
+				break;
+			default:
+				break;
+		}
+	}
+
+	/*
+	 * out[0] is the primitive output buffer: all OUT_BLOB arguments are
+	 * packed into it.  Remaining output buffers (OUT_BLOB_SEQ and friends)
+	 * have sizes derived from input we could not validate, so leave them
+	 * empty rather than guessing.
+	 */
+	if (has_prim) {
+		out[0].s = prim_size;
+		if (prim_size != 0) {
+			out[0].p = calloc(1, prim_size);
+			if (out[0].p == NULL) {
+				free(out);
+				return NULL;
+			}
+		}
+	}
+
+	return out;
+}
+
+/*
+ * Reply with an error result and keep the listener alive.  Returning non-zero
+ * here means we could not even build a well-formed reply, which is fatal.
+ */
+static int reply_error(uint32_t method,
+		       const struct hrpc_method_def_interp4 *def,
+		       uint8_t n_out,
+		       uint32_t *result, uint32_t code,
+		       struct fastrpc_io_buffer **returned)
+{
+	*returned = alloc_error_outbufs(def, n_out);
+	if (*returned == NULL) {
+		fprintf(stderr, "method %u: could not allocate error output buffers\n",
+				method);
+		*result = AEE_ENOMEMORY;
+		return 1;
+	}
+
+	*result = code;
+
+	return 0;
+}
+
 static int invoke_requested_procedure(size_t n_ifaces,
 				      struct fastrpc_interface **ifaces,
 				      uint32_t handle,
@@ -501,62 +580,73 @@ static int invoke_requested_procedure(size_t n_ifaces,
 				      const struct fastrpc_io_buffer *decoded,
 				      struct fastrpc_io_buffer **returned)
 {
+	const struct hrpc_method_def_interp4 *def;
 	const struct fastrpc_function_impl *impl;
-	uint32_t method = REMOTE_SCALARS_METHOD(sc);
+	uint8_t n_out = REMOTE_SCALARS_OUTBUFS(sc);
+	uint32_t method, sc_method = REMOTE_SCALARS_METHOD(sc);
 	int ret;
 
-	if (method < 31) {
-		method = REMOTE_SCALARS_METHOD(sc);
-	} else if (REMOTE_SCALARS_INBUFS(sc) != 0
-		&& decoded[0].s >= sizeof(uint32_t)) {
+	method = sc_method;
+	if (sc_method >= 31) {
+		if (REMOTE_SCALARS_INBUFS(sc) == 0
+		 || decoded[0].s < sizeof(uint32_t)) {
+			fprintf(stderr, "method %u: expected extended method ID, but got none\n",
+					sc_method);
+			return reply_error(sc_method, NULL, n_out, result,
+					   AEE_EBADPARM, returned);
+		}
+
 		method = *(const uint32_t *) decoded[0].p;
-	} else {
-		fprintf(stderr, "Expected extended method ID, but got none\n");
-		*result = AEE_EBADPARM;
-		return 1;
 	}
 
 	if (sc & 0xff) {
-		fprintf(stderr, "Handles are not supported, but got %u in, %u out\n",
-				(sc & 0xf0) >> 4, sc & 0xf);
-		*result = AEE_EBADPARM;
-		return 1;
+		fprintf(stderr, "method %u: handles are not supported, but got %u in, %u out\n",
+				method, (sc & 0xf0) >> 4, sc & 0xf);
+		return reply_error(method, NULL, n_out, result, AEE_EBADPARM,
+				   returned);
 	}
 
 	if (handle >= n_ifaces) {
-		fprintf(stderr, "Unsupported handle: %u\n", handle);
-		*result = AEE_EUNSUPPORTED;
-		return 1;
+		fprintf(stderr, "method %u: unsupported handle: %u\n", method, handle);
+		return reply_error(method, NULL, n_out, result, AEE_EUNSUPPORTED,
+				   returned);
 	}
 
 	if (method >= ifaces[handle]->n_procs) {
-		fprintf(stderr, "Unsupported method: %u (%08x)\n", method, sc);
-		*result = AEE_EUNSUPPORTED;
-		return 1;
+		fprintf(stderr, "method %u: unsupported method (%08x)\n", method, sc);
+		return reply_error(method, NULL, n_out, result, AEE_EUNSUPPORTED,
+				   returned);
 	}
 
 	impl = &ifaces[handle]->procs[method];
 
 	if (impl->def == NULL || impl->impl == NULL) {
-		fprintf(stderr, "Unsupported method: %u (%08x)\n", method, sc);
-		*result = AEE_EUNSUPPORTED;
-		return 1;
+		fprintf(stderr, "method %u: unsupported method (%08x)\n", method, sc);
+		return reply_error(method, NULL, n_out, result, AEE_EUNSUPPORTED,
+				   returned);
 	}
 
-	ret = count_sizes4(impl->def, REMOTE_SCALARS_INBUFS(sc),
-			   REMOTE_SCALARS_OUTBUFS(sc), decoded);
+	def = impl->def;
+
+	ret = count_sizes4(def, REMOTE_SCALARS_INBUFS(sc), n_out, decoded);
 	if (ret) {
-		fprintf(stderr, "Method invoked with less arguments than expected\n");
-		*result = AEE_EBADPARM;
-		return 1;
+		/*
+		 * The signature we have does not match what the DSP sent.  Reply
+		 * with an error but keep serving: aborting here would tear down
+		 * the whole listener and leave the DSP half-attached.
+		 */
+		fprintf(stderr, "method %u: invoked with %u/%u buffers, signature mismatch\n",
+				method, REMOTE_SCALARS_INBUFS(sc), n_out);
+		return reply_error(method, def, n_out, result, AEE_EBADPARM,
+				   returned);
 	}
 
-	*returned = alloc_outbufs4(impl->def, decoded,
-				   REMOTE_SCALARS_OUTBUFS(sc));
-	if (*returned == NULL && impl->def->n_args > 0) {
-		perror("Could not allocate output buffers");
-		*result = AEE_ENOMEMORY;
-		return 1;
+	*returned = alloc_outbufs4(def, decoded, n_out);
+	if (*returned == NULL && n_out > 0) {
+		fprintf(stderr, "method %u: could not allocate output buffers\n",
+				method);
+		return reply_error(method, def, n_out, result, AEE_ENOMEMORY,
+				   returned);
 	}
 
 	*result = impl->impl(ifaces[handle]->data, decoded, *returned);
