@@ -24,16 +24,23 @@
 
 #include <libhexagonrpc/hexagonrpc.h>
 
-extern struct hrpc_method_def_interp4 apps_std_freopen_def;
-extern struct hrpc_method_def_interp4 apps_std_fflush_def;
-extern struct hrpc_method_def_interp4 apps_std_fclose_def;
-extern struct hrpc_method_def_interp4 apps_std_fread_def;
-extern struct hrpc_method_def_interp4 apps_std_fseek_def;
-extern struct hrpc_method_def_interp4 apps_std_fopen_with_env_def;
-extern struct hrpc_method_def_interp4 apps_std_opendir_def;
-extern struct hrpc_method_def_interp4 apps_std_closedir_def;
-extern struct hrpc_method_def_interp4 apps_std_readdir_def;
-extern struct hrpc_method_def_interp4 apps_std_mkdir_def;
-extern struct hrpc_method_def_interp4 apps_std_stat_def;
+extern const struct hrpc_method_def_interp4 apps_std_freopen_def;
+extern const struct hrpc_method_def_interp4 apps_std_fflush_def;
+extern const struct hrpc_method_def_interp4 apps_std_fclose_def;
+extern const struct hrpc_method_def_interp4 apps_std_fread_def;
+extern const struct hrpc_method_def_interp4 apps_std_fwrite_def;
+extern const struct hrpc_method_def_interp4 apps_std_fseek_def;
+extern const struct hrpc_method_def_interp4 apps_std_fopen_with_env_def;
+extern const struct hrpc_method_def_interp4 apps_std_opendir_def;
+extern const struct hrpc_method_def_interp4 apps_std_closedir_def;
+extern const struct hrpc_method_def_interp4 apps_std_readdir_def;
+extern const struct hrpc_method_def_interp4 apps_std_mkdir_def;
+extern const struct hrpc_method_def_interp4 apps_std_stat_def;
+extern const struct hrpc_method_def_interp4 apps_std_fsync_def;
+extern const struct hrpc_method_def_interp4 apps_std_fremove_def;
+extern const struct hrpc_method_def_interp4 apps_std_frename_def;
+extern const struct hrpc_method_def_interp4 apps_std_fopen_fd_def;
+extern const struct hrpc_method_def_interp4 apps_std_fclose_fd_def;
+extern const struct hrpc_method_def_interp4 apps_std_fopen_with_env_fd_def;
 
 #endif /* INTERFACE_APPS_STD_H */
