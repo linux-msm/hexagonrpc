@@ -24,11 +24,14 @@
 #include <libhexagonrpc/hexagonrpc.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 
 #include "interface/adsp_listener.h"
 #include "iobuffer.h"
 #include "listener.h"
+
+#define HRPC_INBUFS_MAX (512 * 1024)
 
 static int count_sizes_in_type4(const struct hrpc_inner_type_def_interp4 *type,
 				const struct fastrpc_io_buffer **curr_inbuf,
@@ -422,10 +425,10 @@ static int return_for_next_invoke(int fd,
 				  uint32_t *handle,
 				  uint32_t *sc,
 				  const struct fastrpc_io_buffer *returned,
-				  struct fastrpc_io_buffer **decoded)
+				  struct fastrpc_io_buffer **decoded,
+				  char *inbufs)
 {
 	struct fastrpc_decoder_context *ctx;
-	char inbufs[256];
 	char *outbufs = NULL;
 	uint32_t inbufs_len;
 	uint32_t outbufs_len;
@@ -447,7 +450,7 @@ static int return_for_next_invoke(int fd,
 				  *rctx, result,
 				  outbufs_len, outbufs,
 				  rctx, handle, sc,
-				  &inbufs_len, 256, inbufs);
+				  &inbufs_len, HRPC_INBUFS_MAX, inbufs);
 	if (ret) {
 		if (ret == -1)
 			perror("Could not fetch next FastRPC message");
@@ -457,8 +460,9 @@ static int return_for_next_invoke(int fd,
 		goto err_free_outbufs;
 	}
 
-	if (inbufs_len > 256) {
-		fprintf(stderr, "Large (>256B) input buffers aren't implemented\n");
+	if (inbufs_len > HRPC_INBUFS_MAX) {
+		fprintf(stderr, "Input buffers larger than %d are not supported\n",
+				HRPC_INBUFS_MAX);
 		ret = -1;
 		goto err_free_outbufs;
 	}
@@ -571,6 +575,7 @@ int run_fastrpc_listener(int fd,
 	uint32_t rctx = 0;
 	uint32_t sc = REMOTE_SCALARS_MAKE(0, 0, 0);
 	uint32_t n_outbufs = 0;
+	char *inbufs;
 	int ret;
 
 	ret = adsp_listener_init2(fd);
@@ -579,10 +584,17 @@ int run_fastrpc_listener(int fd,
 		return ret;
 	}
 
+	/* Reused for every incoming message instead of reallocating 512 KiB. */
+	inbufs = malloc(HRPC_INBUFS_MAX);
+	if (inbufs == NULL) {
+		perror("Could not allocate encoded input buffer");
+		return -1;
+	}
+
 	while (!ret) {
 		ret = return_for_next_invoke(fd,
 					     result, &rctx, &handle, &sc,
-					     returned, &decoded);
+					     returned, &decoded, inbufs);
 		if (ret)
 			break;
 
@@ -600,6 +612,8 @@ int run_fastrpc_listener(int fd,
 
 		n_outbufs = REMOTE_SCALARS_OUTBUFS(sc);
 	}
+
+	free(inbufs);
 
 	return ret;
 }
