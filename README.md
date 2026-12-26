@@ -139,6 +139,17 @@ defined by the `-R` option, or in `/usr/share/qcom` by default:
 These files and directories should be populated with files from your device's
 Android firmware.
 
+The tree below `-R` is never modified. With `-O DIR`, hexagonrpcd backs the
+registry entries (`/persist/sensors/registry`, `/sns/sensors/registry` and
+`/vendor/etc/sensors/registry`, plus their `/mnt/vendor` and `/system/vendor`
+aliases) with a copy-up overlay in `DIR`: the first write copies the file from
+`-R` into `DIR` (creating parent directories as needed), later reads and
+directory listings prefer the overlay copy, and files that exist only below
+`-R` cannot be removed or renamed (EPERM plus a log line). Other paths are
+read-only. Without `-O`, opening a file for writing fails with
+AEE_EUNSUPPORTED. Writing with mode `w` intentionally does not truncate the
+overlay copy; the firmware reopens its registry for writing several times.
+
 If you can pass the `-R` option, the convention is to pass `-R
 /usr/share/qcom/SOC/VENDOR/DEVICE`, where SOC is the SoC name in lowercase,
 VENDOR is the capitalized name of the device vendor, and DEVICE is the device

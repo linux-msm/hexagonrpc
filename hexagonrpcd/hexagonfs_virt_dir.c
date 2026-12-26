@@ -95,6 +95,49 @@ err:
 	return ret;
 }
 
+/*
+ * Forward a write open to the named entry.  The entry itself decides whether
+ * it has a writable overlay; an entry without one reports -EROFS so all the
+ * open-for-write methods agree on "writes are not available here".
+ */
+static int virt_dir_openat_write(struct hexagonfs_fd *dir,
+				 const char *segment,
+				 int flags,
+				 struct hexagonfs_fd **out)
+{
+	const struct hexagonfs_dirent *const **dirlist = dir->data;
+	const struct hexagonfs_dirent *ent;
+	struct hexagonfs_fd *fd;
+	void *fd_data;
+	int ret;
+
+	ent = walk_dir(*dirlist, segment);
+	if (ent == NULL)
+		return -ENOENT;
+
+	if (ent->ops->open_write == NULL)
+		return -EROFS;
+
+	fd = malloc(sizeof(struct hexagonfs_fd));
+	if (fd == NULL)
+		return -ENOMEM;
+
+	ret = ent->ops->open_write(ent->u.ptr, flags, &fd_data);
+	if (ret) {
+		free(fd);
+		return ret;
+	}
+
+	fd->is_assigned = false;
+	fd->up = dir;
+	fd->ops = ent->ops;
+	fd->data = fd_data;
+
+	*out = fd;
+
+	return 0;
+}
+
 static void virt_dir_close(void *fd_data)
 {
 	free(fd_data);
@@ -128,5 +171,6 @@ struct hexagonfs_file_ops hexagonfs_virt_dir_ops = {
 	.close = virt_dir_close,
 	.from_dirent = virt_dir_from_dirent,
 	.openat = virt_dir_openat,
+	.openat_write = virt_dir_openat_write,
 	.stat = virt_dir_stat,
 };

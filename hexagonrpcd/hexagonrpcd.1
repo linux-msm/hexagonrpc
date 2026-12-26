@@ -25,6 +25,12 @@ Run client program with shared file descriptor
 \fB\-R \fIDIR\fP
 Root directory of served files (default: /usr/share/qcom/)
 .TP
+\fB\-O \fIDIR\fP
+Writable overlay directory for the registry files the DSP opens for
+writing\&. The directory and its parents are created if missing, but must
+be creatable and writable by the user hexagonrpcd runs as\&. Without this
+option, opening a file for writing fails with AEE_EUNSUPPORTED\&.
+.TP
 \fB\-s\fP
 Attach to sensorspd
 .TP
@@ -54,6 +60,23 @@ socinfo                 /sys/devices/soc0
 
 These files and directories should be populated with files from your device's
 Android firmware.
+
+The tree below \fB-R\fP is never modified\&. The registry entries (the
+\fI/persist/sensors/registry\fP, \fI/sns/sensors/registry\fP and
+\fI/vendor/etc/sensors/registry\fP paths, including their \fI/mnt/vendor\fP
+and \fI/system/vendor\fP aliases) share one directory definition, so all of
+them show the same files\&. When the DSP opens one of those files for writing
+(the sensors PD does this for its registry), hexagonrpcd copies the read-only
+file into the \fB-O\fP directory, keeping the path relative to the primary
+mount point, and serves the write there instead\&. Files that exist in the
+overlay are then also served for reading and listed first when the directory
+is read, so the DSP sees what it wrote; files that only exist below \fB-R\fP
+are still read from there\&. A file that exists only below \fB-R\fP cannot
+be removed or renamed: such a request fails with EPERM and is logged\&. Other
+directories below \fB-R\fP are read-only, so opening a file for writing there
+fails with AEE_EUNSUPPORTED\&. Opening a file with mode \fBw\fP does not
+truncate an existing overlay copy; this matches the firmware, which reopens
+the same registry file for writing several times while building it\&.
 
 If you can pass the -R option, the convention is to pass -R
 /usr/share/qcom/SOC/VENDOR/DEVICE, where SOC is the SoC name in lowercase,

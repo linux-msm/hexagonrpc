@@ -20,7 +20,9 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <libhexagonrpc/error.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -44,6 +46,53 @@ static const int apps_std_whence_table[] = {
 	SEEK_CUR,
 	SEEK_END,
 };
+
+/*
+ * Every string argument is passed as a BLOB_SEQ, so the decoder gives us
+ * its length in the buffer itself rather than the NUL-terminated length.
+ */
+static bool inbuf_str_ok(const struct fastrpc_io_buffer *buf)
+{
+	return buf->s > 0 && ((const char *) buf->p)[buf->s - 1] == '\0';
+}
+
+/*
+ * Open a file for any of the three "open a file" methods.
+ *
+ * 'w' and 'a' go through the writable hexagonfs path; everything else is a
+ * read-only open.  'w' does not truncate the copied-up file: this firmware
+ * reopens the same file for writing several times while it builds its
+ * registry, so O_TRUNC loses everything written before (measured: the
+ * registry shrank and the accelerometer and proximity sensors disappeared
+ * from the sensor list).
+ */
+static uint32_t apps_std_open_path(struct apps_std_ctx *ctx, int dirfd,
+				   const char *path, char rw_mode, int *out_fd)
+{
+	int fd;
+
+	if (rw_mode == 'w' || rw_mode == 'a') {
+		fd = hexagonfs_openat_write(ctx->fds, ctx->rootfd, dirfd, path,
+					    rw_mode == 'a' ? O_APPEND : 0);
+		if (fd == -EROFS) {
+			fprintf(stderr, "Could not open %s for writing: the writable overlay is not configured\n",
+					path);
+			return AEE_EUNSUPPORTED;
+		}
+	} else {
+		fd = hexagonfs_openat(ctx->fds, ctx->rootfd, dirfd, path);
+	}
+
+	if (fd < 0) {
+		fprintf(stderr, "Could not open %s: %s\n", path,
+				strerror(-fd));
+		return AEE_EFAILED;
+	}
+
+	*out_fd = fd;
+
+	return 0;
+}
 
 /*
  * This is a placeholder function used to complete any I/O operations.
@@ -120,6 +169,149 @@ static uint32_t apps_std_fread(void *data,
 	return 0;
 }
 
+static uint32_t apps_std_fwrite(void *data,
+				const struct fastrpc_io_buffer *inbufs,
+				struct fastrpc_io_buffer *outbufs)
+{
+	struct apps_std_ctx *ctx = data;
+	const struct {
+		uint32_t fd;
+		uint32_t buf_size;
+	} *first_in = inbufs[0].p;
+	struct {
+		uint32_t written;
+		uint32_t is_eof;
+	} *first_out = outbufs[0].p;
+	ssize_t ret;
+
+	ret = hexagonfs_write(ctx->fds, first_in->fd, first_in->buf_size,
+			      inbufs[1].p);
+	if (ret < 0) {
+		/*
+		 * Virtual files cannot be written; the firmware is happy as
+		 * long as the write is accepted.  The real mapped backends now
+		 * report -EROFS/-EBADF instead of silently succeeding.
+		 */
+		if (ret == -ENOSYS) {
+			static bool warned;
+
+			if (!warned) {
+				fprintf(stderr, "Ignoring writes to virtual files\n");
+				warned = true;
+			}
+
+			first_out->written = first_in->buf_size;
+			first_out->is_eof = 0;
+
+			return 0;
+		}
+
+		fprintf(stderr, "Could not write file: %s\n", strerror(-ret));
+		return AEE_EFAILED;
+	}
+
+#ifdef HEXAGONRPC_VERBOSE
+	printf("write(%u, %u) -> %ld\n", first_in->fd, first_in->buf_size, ret);
+#endif
+
+	first_out->written = ret;
+	first_out->is_eof = 0;
+
+	return 0;
+}
+
+static uint32_t apps_std_fopen_fd(void *data,
+				  const struct fastrpc_io_buffer *inbufs,
+				  struct fastrpc_io_buffer *outbufs)
+{
+	struct apps_std_ctx *ctx = data;
+	uint32_t *out = outbufs[0].p;
+	uint32_t ret;
+	int fd;
+
+	/* inbufs[0] is the scalar buffer; the strings start at inbufs[1]. */
+	if (!inbuf_str_ok(&inbufs[1]) || !inbuf_str_ok(&inbufs[2]))
+		return AEE_EBADPARM;
+
+	ret = apps_std_open_path(ctx, ctx->rootfd,
+				 (const char *) inbufs[1].p,
+				 ((const char *) inbufs[2].p)[0], &fd);
+	if (ret)
+		return ret;
+
+	out[0] = fd;
+	out[1] = 0;
+
+	return 0;
+}
+
+static uint32_t apps_std_fclose_fd(void *data,
+				   const struct fastrpc_io_buffer *inbufs,
+				   struct fastrpc_io_buffer *outbufs)
+{
+	struct apps_std_ctx *ctx = data;
+	/*
+	 * Methods above 30 carry the method ID as the first word of the scalar
+	 * buffer (see listener.c), so the fd argument follows it.
+	 */
+	const uint32_t *fd = (const uint32_t *) inbufs[0].p + 1;
+
+	return hexagonfs_close(ctx->fds, *fd) ? AEE_EFAILED : 0;
+}
+
+static uint32_t apps_std_fopen_with_env_fd(void *data,
+					   const struct fastrpc_io_buffer *inbufs,
+					   struct fastrpc_io_buffer *outbufs)
+{
+	struct apps_std_ctx *ctx = data;
+	uint32_t *out = outbufs[0].p;
+	const char *env = inbufs[1].p;
+	const char *path = inbufs[3].p;
+	char rw_mode;
+	uint32_t ret;
+	int dirfd, fd;
+
+	/* inbufs[0] is the scalar buffer; the strings start at inbufs[1]. */
+	if (!inbuf_str_ok(&inbufs[1]) || !inbuf_str_ok(&inbufs[3])
+	 || !inbuf_str_ok(&inbufs[4]))
+		return AEE_EBADPARM;
+
+	rw_mode = ((const char *) inbufs[4].p)[0];
+	if (rw_mode == 'w' || rw_mode == 'a') {
+		ret = apps_std_open_path(ctx, ctx->rootfd, path, rw_mode, &fd);
+		if (ret)
+			return ret;
+
+		out[0] = fd;
+		out[1] = 0;
+		return 0;
+	}
+
+	if (!strcmp(env, "ADSP_LIBRARY_PATH")) {
+		dirfd = ctx->adsp_library_dirfd;
+	} else if (!strcmp(env, "ADSP_AVS_CFG_PATH")) {
+		dirfd = ctx->adsp_avs_cfg_dirfd;
+	} else {
+		fprintf(stderr, "Unknown search directory %s\n", env);
+		return AEE_EBADPARM;
+	}
+
+	if (dirfd < 0) {
+		fprintf(stderr, "Could not open virtual %s: %s\n", env,
+				strerror(-dirfd));
+		return AEE_EFAILED;
+	}
+
+	ret = apps_std_open_path(ctx, dirfd, path, rw_mode, &fd);
+	if (ret)
+		return ret;
+
+	out[0] = fd;
+	out[1] = 0;
+
+	return 0;
+}
+
 static uint32_t apps_std_fseek(void *data,
 			       const struct fastrpc_io_buffer *inbufs,
 			       struct fastrpc_io_buffer *outbufs)
@@ -156,7 +348,10 @@ static uint32_t apps_std_fopen_with_env(void *data,
 {
 	struct apps_std_ctx *ctx = data;
 	uint32_t *out = outbufs[0].p;
+	const char *env = inbufs[1].p;
+	const char *path = inbufs[3].p;
 	char rw_mode;
+	uint32_t ret;
 	int dirfd, fd;
 
 	// The name and environment variable must also be NULL-terminated
@@ -167,40 +362,35 @@ static uint32_t apps_std_fopen_with_env(void *data,
 
 	rw_mode = ((const char *) inbufs[4].p)[0];
 	if (rw_mode == 'w' || rw_mode == 'a') {
-		fprintf(stderr, "Tried to open %s for writing\n",
-				(const char *) inbufs[3].p);
-		return AEE_EUNSUPPORTED;
+		ret = apps_std_open_path(ctx, ctx->rootfd, path, rw_mode, &fd);
+		if (ret)
+			return ret;
+
+		*out = (uint32_t) fd;
+		return 0;
 	}
 
-	if (!strcmp(inbufs[1].p, "ADSP_LIBRARY_PATH")) {
+	if (!strcmp(env, "ADSP_LIBRARY_PATH")) {
 		dirfd = ctx->adsp_library_dirfd;
-	} else if (!strcmp(inbufs[1].p, "ADSP_AVS_CFG_PATH")) {
+	} else if (!strcmp(env, "ADSP_AVS_CFG_PATH")) {
 		dirfd = ctx->adsp_avs_cfg_dirfd;
 	} else {
-		fprintf(stderr, "Unknown search directory %s\n",
-				(const char *) inbufs[1].p);
+		fprintf(stderr, "Unknown search directory %s\n", env);
 		return AEE_EBADPARM;
 	}
 
 	if (dirfd < 0) {
-		fprintf(stderr, "Could not open virtual %s: %s\n",
-				(const char *) inbufs[1].p, strerror(-dirfd));
+		fprintf(stderr, "Could not open virtual %s: %s\n", env,
+				strerror(-dirfd));
 		return AEE_EFAILED;
 	}
 
-	fd = hexagonfs_openat(ctx->fds, ctx->rootfd, dirfd, inbufs[3].p);
-	if (fd < 0) {
-		fprintf(stderr, "Could not open %s: %s\n",
-				(const char *) inbufs[3].p,
-				strerror(errno));
-		return AEE_EFAILED;
-	}
+	ret = apps_std_open_path(ctx, dirfd, path, rw_mode, &fd);
+	if (ret)
+		return ret;
 
 #ifdef HEXAGONRPC_VERBOSE
-	printf("openat($%s, %s, %c) -> %d\n", (const char *) inbufs[1].p,
-					      (const char *) inbufs[3].p,
-					      rw_mode,
-					      fd);
+	printf("openat($%s, %s, %c) -> %d\n", env, path, rw_mode, fd);
 #endif
 
 	*out = fd;
@@ -323,7 +513,7 @@ static uint32_t apps_std_stat(void *data,
 	ret = hexagonfs_fstat(ctx->fds, fd, &stats);
 	if (ret) {
 		fprintf(stderr, "Could not stat %s: %s\n",
-				pathname, strerror(-fd));
+				pathname, strerror(-ret));
 		return AEE_EFAILED;
 	}
 
@@ -396,13 +586,78 @@ void fastrpc_apps_std_deinit(struct fastrpc_interface *iface)
 	struct apps_std_ctx *ctx = iface->data;
 	int i;
 
-	for (i = 0; i < HEXAGONFS_MAX_FD; i++) {
+	/*
+	 * Close from the last fd down: the root is fd 0 and every other fd's
+	 * ".." chain ends at it, so closing the root first would leave the
+	 * remaining fds pointing at freed memory.
+	 */
+	for (i = HEXAGONFS_MAX_FD - 1; i >= 0; i--) {
 		if (ctx->fds[i] != NULL)
 			hexagonfs_close(ctx->fds, i);
 	}
 
 	free(iface->data);
 	free(iface);
+}
+
+static uint32_t apps_std_fsync(void *data,
+			       const struct fastrpc_io_buffer *inbufs,
+			       struct fastrpc_io_buffer *outbufs)
+{
+	struct apps_std_ctx *ctx = data;
+	const uint32_t *fd = inbufs[0].p;
+	int ret;
+
+	ret = hexagonfs_fsync(ctx->fds, *fd);
+	if (ret == -ENOSYS) {
+		/* Virtual files have nothing to flush. */
+		return 0;
+	}
+
+	return ret ? AEE_EFAILED : 0;
+}
+
+static uint32_t apps_std_fremove(void *data,
+				 const struct fastrpc_io_buffer *inbufs,
+				 struct fastrpc_io_buffer *outbufs)
+{
+	struct apps_std_ctx *ctx = data;
+	const char *path = inbufs[1].p;
+	int ret;
+
+	if (!inbuf_str_ok(&inbufs[1]))
+		return AEE_EBADPARM;
+
+	ret = hexagonfs_remove(ctx->fds, ctx->rootfd, ctx->rootfd, path);
+	if (ret) {
+		fprintf(stderr, "Could not remove %s: %s\n", path,
+				strerror(-ret));
+		return AEE_EFAILED;
+	}
+
+	return 0;
+}
+
+static uint32_t apps_std_frename(void *data,
+				 const struct fastrpc_io_buffer *inbufs,
+				 struct fastrpc_io_buffer *outbufs)
+{
+	struct apps_std_ctx *ctx = data;
+	const char *from = inbufs[1].p;
+	const char *to = inbufs[2].p;
+	int ret;
+
+	if (!inbuf_str_ok(&inbufs[1]) || !inbuf_str_ok(&inbufs[2]))
+		return AEE_EBADPARM;
+
+	ret = hexagonfs_rename(ctx->fds, ctx->rootfd, ctx->rootfd, from, to);
+	if (ret) {
+		fprintf(stderr, "Could not rename %s to %s: %s\n", from, to,
+				strerror(-ret));
+		return AEE_EFAILED;
+	}
+
+	return 0;
 }
 
 static const struct fastrpc_function_impl apps_std_procs[] = {
@@ -420,7 +675,10 @@ static const struct fastrpc_function_impl apps_std_procs[] = {
 		.def = &apps_std_fread_def,
 		.impl = apps_std_fread,
 	},
-	{ .def = NULL, .impl = NULL, },
+	{
+		.def = &apps_std_fwrite_def,
+		.impl = apps_std_fwrite,
+	},
 	{ .def = NULL, .impl = NULL, },
 	{ .def = NULL, .impl = NULL, },
 	{ .def = NULL, .impl = NULL, },
@@ -444,8 +702,14 @@ static const struct fastrpc_function_impl apps_std_procs[] = {
 	{ .def = NULL, .impl = NULL, },
 	{ .def = NULL, .impl = NULL, },
 	{ .def = NULL, .impl = NULL, },
-	{ .def = NULL, .impl = NULL, },
-	{ .def = NULL, .impl = NULL, },
+	{
+		.def = &apps_std_fsync_def,
+		.impl = apps_std_fsync,
+	},
+	{
+		.def = &apps_std_fremove_def,
+		.impl = apps_std_fremove,
+	},
 	{ .def = NULL, .impl = NULL, },
 	{
 		.def = &apps_std_opendir_def,
@@ -465,10 +729,30 @@ static const struct fastrpc_function_impl apps_std_procs[] = {
 		.def = &apps_std_stat_def,
 		.impl = apps_std_stat,
 	},
+	{ .def = NULL, .impl = NULL, },
+	{
+		.def = &apps_std_frename_def,
+		.impl = apps_std_frename,
+	},
+	{
+		.def = &apps_std_fopen_fd_def,
+		.impl = apps_std_fopen_fd,
+	},
+	{
+		.def = &apps_std_fclose_fd_def,
+		.impl = apps_std_fclose_fd,
+	},
+	{
+		.def = &apps_std_fopen_with_env_fd_def,
+		.impl = apps_std_fopen_with_env_fd,
+	},
 };
 
 const struct fastrpc_interface apps_std_interface = {
 	.name = "apps_std",
-	.n_procs = 32,
+	.n_procs = HRPC_ARRAY_SIZE(apps_std_procs),
 	.procs = apps_std_procs,
 };
+
+_Static_assert(HRPC_ARRAY_SIZE(apps_std_procs) == 37,
+	       "apps_std_procs must be indexed by the AOSP apps_std IDL");
