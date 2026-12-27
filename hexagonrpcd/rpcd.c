@@ -188,18 +188,20 @@ static int start_clients(size_t n_progs, const char **progs, pid_t *pids)
 	return 0;
 }
 
-static void *start_reverse_tunnel(int fd, const char *device_dir, const char *dsp)
+static int start_reverse_tunnel(int fd, const char *device_dir, const char *dsp)
 {
 	struct fastrpc_interface **ifaces;
 	struct hexagonfs_dirent *root_dir;
 	size_t n_ifaces = 3;
-	int ret;
+	int ret = -1;
 
-	ifaces = malloc(sizeof(struct fastrpc_interface) * n_ifaces);
+	ifaces = calloc(n_ifaces, sizeof(struct fastrpc_interface *));
 	if (ifaces == NULL)
-		return NULL;
+		return -1;
 
 	root_dir = construct_root_dir(device_dir, dsp);
+	if (root_dir == NULL)
+		goto err_free_ifaces;
 
 	/*
 	 * The apps_remotectl interface patiently waits for this function to
@@ -207,27 +209,34 @@ static void *start_reverse_tunnel(int fd, const char *device_dir, const char *ds
 	 * it.
 	 */
 	ifaces[REMOTECTL] = fastrpc_localctl_init(n_ifaces, ifaces);
+	if (ifaces[REMOTECTL] == NULL)
+		goto err_free_ifaces;
 
 	// Dynamic interfaces with no hardcoded handle
 	ifaces[1] = fastrpc_apps_std_init(root_dir);
+	if (ifaces[1] == NULL)
+		goto err_deinit_localctl;
+
 	ifaces[2] = fastrpc_apps_mem_init(fd);
+	if (ifaces[2] == NULL)
+		goto err_deinit_apps_std;
 
 	ret = register_fastrpc_listener(fd);
 	if (ret)
-		goto err;
+		goto err_deinit_apps_mem;
 
-	run_fastrpc_listener(fd, n_ifaces, ifaces);
+	ret = run_fastrpc_listener(fd, n_ifaces, ifaces);
 
+err_deinit_apps_mem:
+	fastrpc_apps_mem_deinit(ifaces[2]);
+err_deinit_apps_std:
+	fastrpc_apps_std_deinit(ifaces[1]);
+err_deinit_localctl:
 	fastrpc_localctl_deinit(ifaces[REMOTECTL]);
-
+err_free_ifaces:
 	free(ifaces);
 
-	return NULL;
-
-err:
-	free(ifaces);
-
-	return NULL;
+	return ret;
 }
 
 static char *read_sysfs_file(const char *path, struct stat *file_stat)
@@ -438,9 +447,12 @@ int main(int argc, char* argv[])
 	if (ret)
 		goto err_close_dev;
 
-	start_reverse_tunnel(fd, device_dir, dsp);
+	ret = start_reverse_tunnel(fd, device_dir, dsp);
 
 	terminate_clients(n_progs, pids);
+
+	if (ret)
+		goto err_close_dev;
 
 	close(fd);
 free_pids:
