@@ -815,6 +815,117 @@ out_tmp:
 	return ret;
 }
 
+/*
+ * Opening .../registry/registry without a trailing slash yields a directory
+ * fd that merges both trees and can be used as the base of relative writes.
+ */
+static int test_production_tree_dir_without_slash(void)
+{
+	char prefix[] = "/tmp/test-overlay-dir-XXXXXX";
+	char overlay[] = "/tmp/test-overlay-dir-ovl-XXXXXX";
+	struct hexagonfs_fd *fds[HEXAGONFS_MAX_FD] = { 0 };
+	struct hexagonfs_dirent *root;
+	char names[16][256];
+	char path[PATH_MAX];
+	char ent[256];
+	char buf[64];
+	int rootfd, dirfd, fd, n = 0, ret = 1;
+
+	if (mkdtemp(prefix) == NULL || mkdtemp(overlay) == NULL)
+		goto out_tmp;
+
+	snprintf(path, sizeof(path), "%s/sensors", prefix);
+	if (mkdir(path, 0755))
+		goto out_tmp;
+	snprintf(path, sizeof(path), "%s/sensors/registry", prefix);
+	if (mkdir(path, 0755))
+		goto out_tmp;
+	snprintf(path, sizeof(path), "%s/sensors/registry/lower.txt", prefix);
+	if (write_file(path, "lower"))
+		goto out_tmp;
+
+	root = construct_root_dir(prefix, "adsp", overlay);
+	if (root == NULL)
+		goto out_tmp;
+	rootfd = hexagonfs_open_root(fds, root);
+	if (rootfd < 0)
+		goto out_tmp;
+
+	/* Seed the overlay side with an entry only present in the upper tree. */
+	fd = hexagonfs_openat_write(fds, rootfd, rootfd,
+				    "/persist/sensors/registry/registry/upper.txt",
+				    0);
+	if (fd < 0) {
+		fprintf(stderr, "upper seed open failed: %d\n", fd);
+		goto err_root;
+	}
+	if (hexagonfs_write(fds, fd, 5, "upper") != 5
+	 || hexagonfs_close(fds, fd))
+		goto err_root;
+
+	dirfd = hexagonfs_openat(fds, rootfd, rootfd,
+				 "/persist/sensors/registry/registry");
+	if (dirfd < 0) {
+		fprintf(stderr, "no-slash dir open failed: %d\n", dirfd);
+		goto err_root;
+	}
+
+	while (n < 16) {
+		ent[0] = '\0';
+		if (hexagonfs_readdir(fds, dirfd, sizeof(ent), ent) < 0)
+			break;
+		if (ent[0] == '\0')
+			break;
+		snprintf(names[n], sizeof(names[n]), "%s", ent);
+		n++;
+	}
+
+	if (!has_name(names, (size_t) n, "lower.txt")
+	 || !has_name(names, (size_t) n, "upper.txt")
+	 || count_name(names, (size_t) n, "lower.txt") != 1
+	 || count_name(names, (size_t) n, "upper.txt") != 1
+	 || count_name(names, (size_t) n, ".") != 1
+	 || count_name(names, (size_t) n, "..") != 1) {
+		fprintf(stderr, "no-slash readdir not merged (n=%d)\n", n);
+		for (int i = 0; i < n; i++)
+			fprintf(stderr, "  %s\n", names[i]);
+		hexagonfs_close(fds, dirfd);
+		goto err_root;
+	}
+
+	/* The dirfd itself must accept relative writes. */
+	fd = hexagonfs_openat_write(fds, rootfd, dirfd, "rel.txt", 0);
+	if (fd < 0) {
+		fprintf(stderr, "relative write via no-slash dirfd: %d\n", fd);
+		hexagonfs_close(fds, dirfd);
+		goto err_root;
+	}
+	if (hexagonfs_write(fds, fd, 3, "rel") != 3
+	 || hexagonfs_close(fds, fd)) {
+		hexagonfs_close(fds, dirfd);
+		goto err_root;
+	}
+
+	snprintf(path, sizeof(path), "%s/persist/sensors/registry/rel.txt",
+		 overlay);
+	if (read_path(path, buf, sizeof(buf)) || strcmp(buf, "rel")) {
+		fprintf(stderr, "relative write landed in the wrong place\n");
+		hexagonfs_close(fds, dirfd);
+		goto err_root;
+	}
+
+	hexagonfs_close(fds, dirfd);
+	hexagonfs_close(fds, rootfd);
+	ret = 0;
+	goto out_tmp;
+
+err_root:
+	hexagonfs_close(fds, rootfd);
+out_tmp:
+	remove_tree(prefix);
+	remove_tree(overlay);
+	return ret;
+}
 
 static void remove_tree(const char *path)
 {
@@ -898,6 +1009,9 @@ int main(void)
 		goto out;
 
 	if (test_production_tree_writes())
+		goto out;
+
+	if (test_production_tree_dir_without_slash())
 		goto out;
 
 	ret = 0;

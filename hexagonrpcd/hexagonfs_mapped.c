@@ -679,11 +679,36 @@ static int mapped_sysfs_stat(struct hexagonfs_fd *fd, struct stat *stats)
  * tree.  Directory carries both dirfds so the rest of hexagonfs never sees
  * an overlay path.
  */
+static int mapped_overlay_open_dir_path(struct mapped_ctx *ctx,
+					const struct hexagonfs_mapped_path *path)
+{
+	int lower_fd = -1, upper_fd = -1;
+
+	errno = 0;
+	if (path->lower != NULL)
+		lower_fd = open(path->lower, O_RDONLY | O_DIRECTORY);
+
+	if (path->upper != NULL && prepare_upper_dir(path->upper))
+		upper_fd = open(path->upper, O_RDONLY | O_DIRECTORY);
+
+	if (lower_fd < 0 && upper_fd < 0)
+		return errno != 0 ? -errno : -ENOENT;
+
+	ctx->fd = lower_fd;
+	ctx->upper_fd = upper_fd;
+	ctx->writable = upper_fd >= 0;
+
+	return 0;
+}
+
 static int mapped_overlay_from_dirent(const void *dirent_data, bool dir,
 				      void **fd_data)
 {
 	const struct hexagonfs_mapped_path *path = dirent_data;
 	struct mapped_ctx *ctx;
+	struct stat st, upper_st;
+	bool lower_is_dir = false, upper_is_dir = false;
+	int lower_fd = -1;
 	int ret;
 
 	ctx = mapped_ctx_alloc();
@@ -693,24 +718,55 @@ static int mapped_overlay_from_dirent(const void *dirent_data, bool dir,
 	ctx->overlay = true;
 
 	if (dir) {
-		int lower_fd = -1, upper_fd = -1;
+		ret = mapped_overlay_open_dir_path(ctx, path);
+		if (ret) {
+			mapped_close(ctx);
+			return ret;
+		}
 
-		if (path->lower != NULL)
-			lower_fd = open(path->lower, O_RDONLY | O_DIRECTORY);
+		*fd_data = ctx;
+		return 0;
+	}
 
-		if (path->upper != NULL && prepare_upper_dir(path->upper))
-			upper_fd = open(path->upper, O_RDONLY | O_DIRECTORY);
+	/*
+	 * Callers do not pass a trailing slash for paths that are used as
+	 * directories (opendir, relative writes), so decide from the actual
+	 * object instead of the request.  Both trees are kept when the path
+	 * names a directory, otherwise the upper regular file wins.
+	 */
+	errno = 0;
+	if (path->lower != NULL) {
+		lower_fd = open(path->lower, O_RDONLY);
+		if (lower_fd >= 0 && fstat(lower_fd, &st) == 0
+		 && S_ISDIR(st.st_mode))
+			lower_is_dir = true;
+	}
 
-		if (lower_fd < 0 && upper_fd < 0) {
+	if (path->upper != NULL && stat(path->upper, &upper_st) == 0
+	 && S_ISDIR(upper_st.st_mode))
+		upper_is_dir = true;
+
+	if (lower_is_dir || upper_is_dir) {
+		if (path->upper != NULL && prepare_upper_dir(path->upper)) {
+			ctx->upper_fd = open(path->upper,
+					     O_RDONLY | O_DIRECTORY);
+		}
+
+		if (lower_is_dir) {
+			ctx->fd = lower_fd;
+			lower_fd = -1;
+		} else if (lower_fd >= 0) {
+			close(lower_fd);
+			lower_fd = -1;
+		}
+
+		if (ctx->fd < 0 && ctx->upper_fd < 0) {
 			ret = errno != 0 ? -errno : -ENOENT;
 			mapped_close(ctx);
 			return ret;
 		}
 
-		ctx->fd = lower_fd;
-		ctx->upper_fd = upper_fd;
-		ctx->writable = upper_fd >= 0;
-
+		ctx->writable = ctx->upper_fd >= 0;
 		*fd_data = ctx;
 		return 0;
 	}
@@ -722,11 +778,15 @@ static int mapped_overlay_from_dirent(const void *dirent_data, bool dir,
 			ctx->fd = open(path->upper, O_RDONLY);
 	}
 
-	if (ctx->fd < 0 && path->lower != NULL)
-		ctx->fd = open(path->lower, O_RDONLY);
+	if (ctx->fd < 0 && lower_fd >= 0) {
+		ctx->fd = lower_fd;
+		lower_fd = -1;
+	} else if (lower_fd >= 0) {
+		close(lower_fd);
+	}
 
 	if (ctx->fd < 0 && !path->or_empty) {
-		ret = -errno;
+		ret = errno != 0 ? -errno : -ENOENT;
 		mapped_close(ctx);
 		return ret;
 	}
