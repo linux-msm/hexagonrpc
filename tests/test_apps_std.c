@@ -181,6 +181,24 @@ static uint32_t call_close(struct fastrpc_interface *iface, uint32_t fd)
 	return apps_std_interface.procs[3].impl(iface->data, inbufs, outbufs);
 }
 
+static uint32_t call_close_fd(struct fastrpc_interface *iface,
+			      uint32_t method_word, uint32_t fd)
+{
+	struct fastrpc_io_buffer inbufs[1];
+	struct fastrpc_io_buffer outbufs[1];
+	uint32_t prim[2];
+
+	prim[0] = method_word;
+	prim[1] = fd;
+
+	memset(inbufs, 0, sizeof(inbufs));
+	memset(outbufs, 0, sizeof(outbufs));
+	inbufs[0].p = prim;
+	inbufs[0].s = sizeof(prim);
+
+	return apps_std_interface.procs[35].impl(iface->data, inbufs, outbufs);
+}
+
 static uint32_t call_write(struct fastrpc_interface *iface, uint32_t fd,
 			   const char *data)
 {
@@ -473,6 +491,68 @@ static int open_without_overlay(void)
 	return 0;
 }
 
+/*
+ * Method 35 (fclose_fd) takes the extended method word followed by the fd
+ * in the scalar buffer.  Closing an fd that fopen_fd opened must report 0,
+ * and the method word must be skipped rather than used as the fd.
+ */
+static int test_fclose_fd(void)
+{
+	struct env e;
+	uint32_t fd = 0;
+
+	memset(&e, 0, sizeof(e));
+	if (setup_env(&e, true))
+		return 1;
+
+	if (call_open(e.iface, 34, "ADSP_LIBRARY_PATH",
+		      "/persist/sensors/registry/sns_reg_version", "r",
+		      &fd) != 0) {
+		teardown_env(&e);
+		return 1;
+	}
+
+	/* Scalar buffer is [35][fd]. */
+	if (call_close_fd(e.iface, 35, fd) != 0) {
+		fprintf(stderr, "fclose_fd(35, %u) failed\n", fd);
+		teardown_env(&e);
+		return 1;
+	}
+
+	/* The fd is really closed: closing it again must fail. */
+	if (call_close(e.iface, fd) == 0) {
+		fprintf(stderr, "fclose_fd did not close fd %u\n", fd);
+		teardown_env(&e);
+		return 1;
+	}
+
+	/* A different method word in slot 0 is ignored. */
+	if (call_open(e.iface, 34, "ADSP_LIBRARY_PATH",
+		      "/persist/sensors/registry/sns_reg_version", "r",
+		      &fd) != 0) {
+		teardown_env(&e);
+		return 1;
+	}
+	if (call_close_fd(e.iface, 0, fd) != 0) {
+		fprintf(stderr, "fclose_fd with unexpected method word failed\n");
+		teardown_env(&e);
+		return 1;
+	}
+	if (call_close(e.iface, fd) == 0) {
+		teardown_env(&e);
+		return 1;
+	}
+
+	/* The fixed method stays in the table at index 35. */
+	if (apps_std_interface.procs[35].def != &apps_std_fclose_fd_def) {
+		teardown_env(&e);
+		return 1;
+	}
+
+	teardown_env(&e);
+	return 0;
+}
+
 static int test_remove_rename_args(void)
 {
 	struct env e;
@@ -555,6 +635,9 @@ int main(void)
 		return 1;
 
 	if (open_without_overlay())
+		return 1;
+
+	if (test_fclose_fd())
 		return 1;
 
 	if (test_remove_rename_args())
