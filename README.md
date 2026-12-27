@@ -139,6 +139,23 @@ defined by the `-R` option, or in `/usr/share/qcom` by default:
 These files and directories should be populated with files from your device's
 Android firmware.
 
+The tree below `-R` is never modified. With `-O DIR`, hexagonrpcd backs the
+registry entries and the directories holding them (`/persist/sensors` and
+`/persist/sensors/registry`, plus their `/sns/sensors/...`,
+`/vendor/etc/sensors/registry`, `/mnt/vendor/...` and `/system/vendor/...`
+aliases) with a copy-up overlay in `DIR`: files the DSP creates in those
+directories (such as `registry/fstempfile` and `cam_registry_dump.txt`) are
+written under `DIR/persist/sensors/...`, the first write to a declared file
+copies it from `-R` into `DIR` (creating parent directories as needed), later
+reads and directory listings prefer the overlay copy, and files that exist
+only below `-R` cannot be removed or renamed (EPERM plus a log line). Other
+paths are read-only. Without `-O`, opening a file for writing fails with
+AEE_EUNSUPPORTED. Writing with mode `w` intentionally does not truncate the
+overlay copy; the firmware reopens its registry for writing several times.
+All registry directory aliases share one directory definition, so the
+former `/vendor/etc/sensors/registry/config` alias entry is no longer
+exposed; `config` remains available as `/vendor/etc/sensors/config`.
+
 If you can pass the `-R` option, the convention is to pass `-R
 /usr/share/qcom/SOC/VENDOR/DEVICE`, where SOC is the SoC name in lowercase,
 VENDOR is the capitalized name of the device vendor, and DEVICE is the device
