@@ -22,6 +22,7 @@
 #include <inttypes.h>
 #include <libhexagonrpc/error.h>
 #include <libhexagonrpc/hexagonrpc.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -100,14 +101,26 @@ static int count_sizes4(const struct hrpc_method_def_interp4 *def,
 			const struct fastrpc_io_buffer *inbufs)
 {
 	const struct hrpc_inner_type_def_interp4 *inner_type;
-	const void *pos = inbufs[0].p;
-	const void *end = (const char *) inbufs[0].p + inbufs[0].s;
-	const struct fastrpc_io_buffer *inbufs_end = &inbufs[n_inbufs];
-	const struct fastrpc_io_buffer *curr_inbuf = &inbufs[1];
+	const void *pos, *end;
+	const struct fastrpc_io_buffer *inbufs_end, *curr_inbuf;
 	size_t size, i, j;
 	const void *inner_pos;
 	const void *inner_end;
 	int ret;
+
+	/*
+	 * inbufs[0] is the primitive input buffer, and every definition the
+	 * listener serves starts with one.  A request that announces zero
+	 * input buffers cannot match: reject it instead of reading inbufs[0]
+	 * past the decoded array.
+	 */
+	if (n_inbufs == 0)
+		return -1;
+
+	pos = inbufs[0].p;
+	end = (const char *) inbufs[0].p + inbufs[0].s;
+	inbufs_end = &inbufs[n_inbufs];
+	curr_inbuf = &inbufs[1];
 
 	if (def->msg_id > 30)
 		pos = (const uint32_t *) pos + 1;
