@@ -1,2 +1,4 @@
 option('hexagonrpcd_verbose', type : 'boolean', value : false,
   description : 'Compile hexagonrpcd with extra logging for each remote method invocation')
+option('hexagonrpcd_root_dir', type : 'string', value : '/usr/share/qcom',
+  description : 'Default root directory of served files')
