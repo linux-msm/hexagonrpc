@@ -397,9 +397,20 @@ void fastrpc_apps_std_deinit(struct fastrpc_interface *iface)
 	int i;
 
 	for (i = 0; i < HEXAGONFS_MAX_FD; i++) {
+		if (i == ctx->rootfd ||
+		    i == ctx->adsp_avs_cfg_dirfd ||
+		    i == ctx->adsp_library_dirfd)
+			continue;
 		if (ctx->fds[i] != NULL)
 			hexagonfs_close(ctx->fds, i);
 	}
+
+	if (ctx->adsp_avs_cfg_dirfd >= 0 && ctx->fds[ctx->adsp_avs_cfg_dirfd] != NULL)
+		hexagonfs_close(ctx->fds, ctx->adsp_avs_cfg_dirfd);
+	if (ctx->adsp_library_dirfd >= 0 && ctx->fds[ctx->adsp_library_dirfd] != NULL)
+		hexagonfs_close(ctx->fds, ctx->adsp_library_dirfd);
+	if (ctx->rootfd >= 0 && ctx->fds[ctx->rootfd] != NULL)
+		hexagonfs_close(ctx->fds, ctx->rootfd);
 
 	free(iface->data);
 	free(iface);
