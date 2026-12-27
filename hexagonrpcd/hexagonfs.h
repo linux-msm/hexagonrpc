@@ -74,6 +74,20 @@ struct hexagonfs_mapped_path {
 	bool or_empty;
 };
 
+struct hexagonfs_dirent;
+
+/*
+ * A virtual directory with declared children plus a physical directory
+ * behind it.  Lookups that hit a declared child are handled exactly like a
+ * plain virt_dir; every other name (and directory writes) is resolved in
+ * the backing overlay directory, so files the DSP creates next to the
+ * declared entries land in the writable overlay.
+ */
+struct hexagonfs_virt_overlay_dir {
+	struct hexagonfs_dirent *const *entries;
+	struct hexagonfs_mapped_path *path;
+};
+
 struct hexagonfs_dirent {
 	const char *name;
 
@@ -83,6 +97,7 @@ struct hexagonfs_dirent {
 		struct hexagonfs_dirent **dir;
 		const char *phys;
 		struct hexagonfs_mapped_path *mapped;
+		struct hexagonfs_virt_overlay_dir *overlay_dir;
 	} u;
 };
 
@@ -100,6 +115,7 @@ extern struct hexagonfs_file_ops hexagonfs_mapped_or_empty_ops;
 extern struct hexagonfs_file_ops hexagonfs_mapped_sysfs_ops;
 extern struct hexagonfs_file_ops hexagonfs_plat_subtype_name_ops;
 extern struct hexagonfs_file_ops hexagonfs_virt_dir_ops;
+extern struct hexagonfs_file_ops hexagonfs_virt_overlay_dir_ops;
 
 int hexagonfs_open_root(struct hexagonfs_fd **fds, struct hexagonfs_dirent *root);
 int hexagonfs_openat(struct hexagonfs_fd **fds, int rootfd, int dirfd, const char *name);

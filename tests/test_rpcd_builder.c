@@ -11,17 +11,33 @@
 #include "../hexagonrpcd/hexagonfs.h"
 #include "../hexagonrpcd/rpcd_builder.h"
 
+static struct hexagonfs_dirent *const *dir_entries(struct hexagonfs_dirent *dir)
+{
+	if (dir == NULL)
+		return NULL;
+
+	if (dir->ops == &hexagonfs_virt_dir_ops)
+		return dir->u.dir;
+
+	if (dir->ops == &hexagonfs_virt_overlay_dir_ops
+	 && dir->u.overlay_dir != NULL)
+		return dir->u.overlay_dir->entries;
+
+	return NULL;
+}
+
 static struct hexagonfs_dirent *find_child(struct hexagonfs_dirent *dir,
 					   const char *name)
 {
+	struct hexagonfs_dirent *const *entries = dir_entries(dir);
 	size_t i;
 
-	if (dir == NULL || dir->ops != &hexagonfs_virt_dir_ops)
+	if (entries == NULL)
 		return NULL;
 
-	for (i = 0; dir->u.dir[i] != NULL; i++) {
-		if (strcmp(dir->u.dir[i]->name, name) == 0)
-			return dir->u.dir[i];
+	for (i = 0; entries[i] != NULL; i++) {
+		if (strcmp(entries[i]->name, name) == 0)
+			return entries[i];
 	}
 
 	return NULL;
@@ -56,19 +72,46 @@ static const char *const registry_names[] = {
 static int check_registry_dir(struct hexagonfs_dirent *dir, const char *lower,
 			      const char *upper)
 {
+	struct hexagonfs_dirent *const *entries;
+	struct hexagonfs_virt_overlay_dir *vdir;
+	struct hexagonfs_mapped_path *dir_path;
 	size_t i, n_ents = 0;
 
-	if (dir == NULL || dir->ops != &hexagonfs_virt_dir_ops)
+	if (dir == NULL || dir->ops != &hexagonfs_virt_overlay_dir_ops)
 		return 1;
 
+	vdir = dir->u.overlay_dir;
+	if (vdir == NULL || vdir->entries == NULL || vdir->path == NULL)
+		return 1;
+
+	entries = vdir->entries;
+
 	/* The array is NULL-terminated and its length matches the contents. */
-	for (n_ents = 0; dir->u.dir[n_ents] != NULL; n_ents++)
+	for (n_ents = 0; entries[n_ents] != NULL; n_ents++)
 		;
 	if (n_ents != sizeof(registry_names) / sizeof(registry_names[0]))
 		return 1;
 
+	/* The fallback directory mirrors the same lower/upper tree. */
+	dir_path = vdir->path;
+	if (dir_path->lower == NULL || strcmp(dir_path->lower, lower) != 0)
+		return 1;
+
+	if (upper == NULL) {
+		if (dir_path->upper != NULL)
+			return 1;
+	} else {
+		char expected_dir_upper[256];
+
+		snprintf(expected_dir_upper, sizeof(expected_dir_upper),
+			 "%s/sensors/registry/", upper);
+		if (dir_path->upper == NULL
+		 || strcmp(dir_path->upper, expected_dir_upper) != 0)
+			return 1;
+	}
+
 	for (i = 0; i < n_ents; i++) {
-		struct hexagonfs_dirent *ent = dir->u.dir[i];
+		struct hexagonfs_dirent *ent = entries[i];
 		struct hexagonfs_mapped_path *path;
 		const char *expected_lower;
 		bool or_empty;
@@ -160,6 +203,50 @@ static int check_aliases(struct hexagonfs_dirent *root, const char *upper)
 	if (find_path(root, "/vendor/etc/sensors/sns_reg_config") == NULL)
 		return 1;
 
+	/*
+	 * Declared change: all registry aliases share the registry directory
+	 * definition, so the old /vendor/etc/sensors/registry/config entry is
+	 * not present any more (config stays at /vendor/etc/sensors/config).
+	 */
+	if (find_path(root, "/vendor/etc/sensors/registry/config") != NULL)
+		return 1;
+
+	/* /persist/sensors and /sns/sensors share one overlay directory. */
+	if (find_path(root, "/persist/sensors") == NULL
+	 || find_path(root, "/persist/sensors") != find_path(root, "/sns/sensors"))
+		return 1;
+
+	return 0;
+}
+
+static int check_sensors_dir(struct hexagonfs_dirent *root, const char *upper)
+{
+	struct hexagonfs_dirent *dir = find_path(root, "/persist/sensors");
+	struct hexagonfs_virt_overlay_dir *vdir;
+	struct hexagonfs_mapped_path *path;
+
+	if (dir == NULL || dir->ops != &hexagonfs_virt_overlay_dir_ops)
+		return 1;
+
+	vdir = dir->u.overlay_dir;
+	if (vdir == NULL || vdir->entries == NULL || vdir->path == NULL)
+		return 1;
+
+	path = vdir->path;
+	if (path->lower == NULL || strcmp(path->lower, "/test/sensors/") != 0)
+		return 1;
+
+	if (upper == NULL) {
+		if (path->upper != NULL)
+			return 1;
+	} else {
+		char expected[256];
+
+		snprintf(expected, sizeof(expected), "%s/sensors/", upper);
+		if (path->upper == NULL || strcmp(path->upper, expected) != 0)
+			return 1;
+	}
+
 	return 0;
 }
 
@@ -173,12 +260,16 @@ int main(void)
 		return 1;
 	if (check_aliases(root, NULL))
 		return 1;
+	if (check_sensors_dir(root, NULL))
+		return 1;
 
 	/* With -O every alias gets the same overlay path. */
 	root = construct_root_dir("/test", "adsp", "/tmp/hrpcd-overlay/");
 	if (root == NULL)
 		return 1;
 	if (check_aliases(root, "/tmp/hrpcd-overlay/persist"))
+		return 1;
+	if (check_sensors_dir(root, "/tmp/hrpcd-overlay/persist"))
 		return 1;
 
 	return 0;

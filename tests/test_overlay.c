@@ -14,8 +14,11 @@
 #include <unistd.h>
 
 #include "../hexagonrpcd/hexagonfs.h"
+#include "../hexagonrpcd/rpcd_builder.h"
 
 #define REGISTRY_PATH "/persist/sensors/registry/sns_reg_version"
+
+static void remove_tree(const char *path);
 
 static int write_file(const char *path, const char *content)
 {
@@ -34,6 +37,51 @@ static int write_file(const char *path, const char *content)
 	close(fd);
 
 	return 0;
+}
+
+static int read_path(const char *path, char *buf, size_t size)
+{
+	int fd;
+	ssize_t n;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -errno;
+
+	n = read(fd, buf, size - 1);
+	close(fd);
+	if (n < 0)
+		return -errno;
+
+	buf[n] = '\0';
+	return 0;
+}
+
+static int read_via_fd(struct hexagonfs_fd **fds, int fd, char *buf, size_t size)
+{
+	ssize_t n;
+
+	n = hexagonfs_read(fds, fd, size - 1, buf);
+	if (n < 0)
+		return (int) n;
+
+	buf[n] = '\0';
+	return 0;
+}
+
+static int read_path_via(struct hexagonfs_fd **fds, const char *name,
+			 char *buf, size_t size)
+{
+	int fd, ret;
+
+	fd = hexagonfs_openat(fds, 0, 0, name);
+	if (fd < 0)
+		return fd;
+
+	ret = read_via_fd(fds, fd, buf, size);
+	hexagonfs_close(fds, fd);
+
+	return ret;
 }
 
 static int make_root(struct hexagonfs_dirent *dirent,
@@ -601,6 +649,173 @@ static int test_stat_write_bit(const char *root, const char *overlay)
 	return 0;
 }
 
+/*
+ * The production tree (construct_root_dir) must accept the two files the
+ * sensors PD creates next to the declared registry entries, and keep the
+ * declared entries and their aliases working.
+ */
+static int test_production_tree_writes(void)
+{
+	char prefix[] = "/tmp/test-overlay-prod-XXXXXX";
+	char overlay[] = "/tmp/test-overlay-prod-ovl-XXXXXX";
+	struct hexagonfs_fd *fds[HEXAGONFS_MAX_FD] = { 0 };
+	struct hexagonfs_dirent *root;
+	char path[PATH_MAX];
+	char buf[128];
+	int rootfd, fd, ret = 1;
+
+	if (mkdtemp(prefix) == NULL || mkdtemp(overlay) == NULL)
+		goto out_tmp;
+
+	snprintf(path, sizeof(path), "%s/sensors", prefix);
+	if (mkdir(path, 0755))
+		goto out_tmp;
+	snprintf(path, sizeof(path), "%s/sensors/registry", prefix);
+	if (mkdir(path, 0755))
+		goto out_tmp;
+	snprintf(path, sizeof(path), "%s/sensors/registry/sns_reg_version",
+		 prefix);
+	if (write_file(path, "version=0"))
+		goto out_tmp;
+	snprintf(path, sizeof(path),
+		 "%s/sensors/registry/parsed_file_list.csv", prefix);
+	if (write_file(path, "csv"))
+		goto out_tmp;
+	snprintf(path, sizeof(path), "%s/sensors/registry/lower.txt", prefix);
+	if (write_file(path, "lower"))
+		goto out_tmp;
+
+	root = construct_root_dir(prefix, "adsp", overlay);
+	if (root == NULL)
+		goto out_tmp;
+
+	rootfd = hexagonfs_open_root(fds, root);
+	if (rootfd < 0)
+		goto out_tmp;
+
+	/* The firmware writes these two paths during attach. */
+	fd = hexagonfs_openat_write(fds, rootfd, rootfd,
+				    "/persist/sensors/registry/fstempfile", 0);
+	if (fd < 0) {
+		fprintf(stderr, "fstempfile open failed: %d\n", fd);
+		goto err_root;
+	}
+	if (hexagonfs_write(fds, fd, 4, "temp") != 4
+	 || hexagonfs_close(fds, fd)) {
+		fprintf(stderr, "fstempfile write failed\n");
+		goto err_root;
+	}
+
+	snprintf(path, sizeof(path),
+		 "%s/persist/sensors/registry/fstempfile", overlay);
+	if (read_path(path, buf, sizeof(buf)) || strcmp(buf, "temp")) {
+		fprintf(stderr, "fstempfile not in overlay at %s\n", path);
+		goto err_root;
+	}
+
+	fd = hexagonfs_openat_write(fds, rootfd, rootfd,
+				    "/persist/sensors/cam_registry_dump.txt", 0);
+	if (fd < 0) {
+		fprintf(stderr, "cam_registry_dump.txt open failed: %d\n", fd);
+		goto err_root;
+	}
+	if (hexagonfs_write(fds, fd, 7, "camdump") != 7
+	 || hexagonfs_close(fds, fd)) {
+		fprintf(stderr, "cam_registry_dump.txt write failed\n");
+		goto err_root;
+	}
+
+	snprintf(path, sizeof(path),
+		 "%s/persist/sensors/cam_registry_dump.txt", overlay);
+	if (read_path(path, buf, sizeof(buf)) || strcmp(buf, "camdump")) {
+		fprintf(stderr, "cam_registry_dump.txt not in overlay at %s\n",
+				path);
+		goto err_root;
+	}
+
+	/* All aliases read the same overlay copy. */
+	if (read_path_via(fds, "/mnt/vendor/persist/sensors/registry/fstempfile",
+			  buf, sizeof(buf)) || strcmp(buf, "temp")
+	 || read_path_via(fds, "/sns/sensors/registry/fstempfile",
+			  buf, sizeof(buf)) || strcmp(buf, "temp")
+	 || read_path_via(fds, "/vendor/etc/sensors/registry/fstempfile",
+			  buf, sizeof(buf)) || strcmp(buf, "temp")
+	 || read_path_via(fds, "/mnt/vendor/persist/sensors/cam_registry_dump.txt",
+			  buf, sizeof(buf)) || strcmp(buf, "camdump")) {
+		fprintf(stderr, "aliases do not see the overlay files\n");
+		goto err_root;
+	}
+
+	/* Declared entries remain available. */
+	if (read_path_via(fds, "/persist/sensors/registry/sns_reg_version",
+			  buf, sizeof(buf)) || strcmp(buf, "version=0")
+	 || read_path_via(fds, "/persist/sensors/registry/parsed_file_list.csv",
+			  buf, sizeof(buf)) || strcmp(buf, "csv")
+	 || read_path_via(fds, "/persist/sensors/registry/registry/lower.txt",
+			  buf, sizeof(buf)) || strcmp(buf, "lower")) {
+		fprintf(stderr, "declared registry entries broken\n");
+		goto err_root;
+	}
+
+	/* Lower-only files still refuse removal and rename. */
+	ret = hexagonfs_remove(fds, rootfd, rootfd,
+			       "/persist/sensors/registry/registry/lower.txt");
+	if (ret != -EPERM) {
+		fprintf(stderr, "lower-only remove returned %d\n", ret);
+		ret = 1;
+		goto err_root;
+	}
+	ret = hexagonfs_remove(fds, rootfd, rootfd,
+			       "/persist/sensors/registry/lower.txt");
+	if (ret != -EPERM) {
+		fprintf(stderr, "lower-only registry remove returned %d\n", ret);
+		ret = 1;
+		goto err_root;
+	}
+	ret = hexagonfs_rename(fds, rootfd, rootfd,
+			       "/persist/sensors/registry/lower.txt",
+			       "/persist/sensors/registry/moved.txt");
+	if (ret != -EPERM) {
+		fprintf(stderr, "lower-only rename returned %d\n", ret);
+		ret = 1;
+		goto err_root;
+	}
+
+	hexagonfs_close(fds, rootfd);
+
+	/* Without -O the same writes are refused with -EROFS. */
+	root = construct_root_dir(prefix, "adsp", NULL);
+	if (root == NULL)
+		goto out_tmp;
+	rootfd = hexagonfs_open_root(fds, root);
+	if (rootfd < 0)
+		goto out_tmp;
+	ret = hexagonfs_openat_write(fds, rootfd, rootfd,
+				     "/persist/sensors/registry/fstempfile", 0);
+	if (ret >= 0) {
+		hexagonfs_close(fds, ret);
+		fprintf(stderr, "write without -O succeeded\n");
+		ret = 1;
+		goto err_root;
+	}
+	if (ret != -EROFS) {
+		fprintf(stderr, "write without -O returned %d\n", ret);
+		ret = 1;
+		goto err_root;
+	}
+	hexagonfs_close(fds, rootfd);
+	ret = 0;
+	goto out_tmp;
+
+err_root:
+	hexagonfs_close(fds, rootfd);
+out_tmp:
+	remove_tree(prefix);
+	remove_tree(overlay);
+	return ret;
+}
+
+
 static void remove_tree(const char *path)
 {
 	char cmd[PATH_MAX + 16];
@@ -680,6 +895,9 @@ int main(void)
 		goto out;
 
 	if (reset_dir(overlay) || test_stat_write_bit(root, overlay))
+		goto out;
+
+	if (test_production_tree_writes())
 		goto out;
 
 	ret = 0;
