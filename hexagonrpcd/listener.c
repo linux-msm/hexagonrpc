@@ -106,6 +106,7 @@ static int count_sizes4(const struct hrpc_method_def_interp4 *def,
 	size_t size, i, j;
 	const void *inner_pos;
 	const void *inner_end;
+	bool has_prim_out = false;
 	int ret;
 
 	/*
@@ -188,8 +189,32 @@ static int count_sizes4(const struct hrpc_method_def_interp4 *def,
 
 				break;
 			case HRPC_ARG_OUT_BLOB:
+				/*
+				 * All OUT_BLOB arguments share out[0], the primitive
+				 * output buffer, so consume one outbuf for the first
+				 * one only.  alloc_outbufs4() starts indexing at
+				 * out[1] once an OUT_BLOB or OUT_TYPE argument is
+				 * present, so a signature that omits that buffer
+				 * would make it write past the array.
+				 */
+				if (!has_prim_out) {
+					if (n_outbufs == 0)
+						return -1;
+
+					n_outbufs--;
+					has_prim_out = true;
+				}
+
 				break;
 			case HRPC_ARG_OUT_TYPE:
+				if (!has_prim_out) {
+					if (n_outbufs == 0)
+						return -1;
+
+					n_outbufs--;
+					has_prim_out = true;
+				}
+
 				inner_type = &def->inner_types[def->args[i].d];
 				ret = count_sizes_out_type4(inner_type,
 							    &n_outbufs,

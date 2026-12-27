@@ -4,13 +4,15 @@
  *
  * run_fastrpc_listener() only talks to the DSP through
  * adsp_listener_init2()/adsp_listener_next2(), so a stub hexagonrpc() can
- * feed it crafted requests without a device.  The case below is the first
- * malformed signature from issue #33: a request that announces zero input
- * buffers must be rejected before count_sizes4() reads inbufs[0].
+ * feed it crafted requests without a device.  The cases cover the malformed
+ * scalar signatures from issue #33: a signature that announces zero input
+ * buffers or omits the primitive output buffer slot has to be rejected
+ * before count_sizes4()/alloc_outbufs4() index past the decoded buffers.
  *
- * Note: the out-of-bounds read is of a malloc(0) region, which happens to
- * fail validation on most allocators even without the fix.  Build with
- * -Db_sanitize=address (or run under valgrind) to see it fail before the fix.
+ * Note: the zero-input-buffer case is an out-of-bounds read of a malloc(0)
+ * region, which happens to fail validation on most allocators even without
+ * the fix.  Build with -Db_sanitize=address (or run under valgrind) to see
+ * it fail before the fix; the short-output-buffer cases fail either way.
  */
 
 #include <stdarg.h>
@@ -219,6 +221,46 @@ static int test_zero_inbufs(void)
 	return 0;
 }
 
+/* fread with n_out=1: the primitive output buffer slot is missing. */
+static int test_short_outbufs(void)
+{
+	const char *name = "short_outbufs_fread";
+	unsigned char prim[8];
+	const size_t sizes[1] = { sizeof(prim) };
+	const void *datas[1] = { prim };
+	int calls, ret;
+
+	put_u32(prim, 5); /* fd */
+	put_u32(prim + 4, 4); /* size */
+
+	ret = run_request(REMOTE_SCALARS_MAKE(4, 1, 1), 1, sizes, datas,
+			  &calls);
+	expect(calls == 0, name, "method was invoked");
+	expect(ret == 1, name, "listener did not stop on the invalid request");
+	printf("%s: ret=%d impl_calls=%d\n", name, ret, calls);
+	return 0;
+}
+
+/* opendir with n_out=0: same missing slot, no OUT_BLOB_SEQ in the def. */
+static int test_missing_prim_outbuf_opendir(void)
+{
+	const char *name = "missing_prim_outbuf_opendir";
+	unsigned char prim[4];
+	const unsigned char path[1] = { '/' };
+	const size_t sizes[2] = { sizeof(prim), sizeof(path) };
+	const void *datas[2] = { prim, path };
+	int calls, ret;
+
+	put_u32(prim, 1); /* BLOB_SEQ length */
+
+	ret = run_request(REMOTE_SCALARS_MAKE(26, 2, 0), 2, sizes, datas,
+			  &calls);
+	expect(calls == 0, name, "method was invoked");
+	expect(ret == 1, name, "listener did not stop on the invalid request");
+	printf("%s: ret=%d impl_calls=%d\n", name, ret, calls);
+	return 0;
+}
+
 /* Valid fread: accepted, method runs, listener keeps serving. */
 static int test_valid_fread(void)
 {
@@ -268,6 +310,8 @@ int main(void)
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	test_zero_inbufs();
+	test_short_outbufs();
+	test_missing_prim_outbuf_opendir();
 	test_valid_fread();
 	test_extra_outbuf();
 
