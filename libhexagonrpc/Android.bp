@@ -2,9 +2,10 @@ cc_library_shared {
     name: "libhexagonrpc",
     defaults: ["hexagonrpc_defaults"],
     srcs: [
-        "context.c",
-        "fastrpc.c",
-        "interfaces.c",
+        "error.c",
+        "handle.c",
+        "hexagonrpc.c",
+        "interface/remotectl.c",
         "session.c",
     ],
     vendor: true,

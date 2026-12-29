@@ -2,7 +2,7 @@ cc_binary {
     name: "chrecd",
     defaults: ["hexagonrpc_defaults"],
     srcs: [
-        "interfaces.c",
+        "interface/chre_slpi.c",
         "main.c",
     ],
     shared_libs: [
